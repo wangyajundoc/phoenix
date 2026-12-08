@@ -23,7 +23,6 @@ import {
   PROJECT_EVALUATOR_TARGETS,
   toEvaluatorRecordKind,
   toProjectEvaluatorSamplingFraction,
-  type ProjectEvaluatorRecordKind,
   type ProjectEvaluatorScope,
   type ProjectEvaluatorTarget,
   withProjectEvaluatorTarget,
@@ -45,6 +44,7 @@ import {
   type TraceFilterConditionFieldCoreProps,
   useTraceFilterVocabulary,
 } from "@phoenix/pages/project/TraceFilterConditionField";
+import type { ProjectEvaluatorRecordKind } from "@phoenix/types";
 import { assertUnreachable } from "@phoenix/typeUtils";
 
 /** The target, sampling, delay, and filter fields wired to a scope object. */
