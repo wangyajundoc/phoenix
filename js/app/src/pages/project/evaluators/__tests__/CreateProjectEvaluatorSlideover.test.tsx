@@ -1,6 +1,7 @@
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type * as ReactRelay from "react-relay";
+import invariant from "tiny-invariant";
 
 import { installTestStorage } from "@phoenix/__tests__/installTestStorage";
 import type { EvaluatorPlaygroundProviderQuery } from "@phoenix/components/evaluators/__generated__/EvaluatorPlaygroundProviderQuery.graphql";
@@ -15,14 +16,18 @@ import {
   CreateProjectEvaluatorSlideover,
   type ProjectEvaluatorCreationMode,
 } from "@phoenix/pages/project/evaluators/CreateProjectEvaluatorSlideover";
+import { ProjectEvaluatorSlideover } from "@phoenix/pages/project/evaluators/ProjectEvaluatorSlideover";
 import { createAgentStore } from "@phoenix/store/agentStore";
 import { DEFAULT_LLM_EVALUATOR_STORE_VALUES } from "@phoenix/store/evaluatorStore";
+import type { PlaygroundStore } from "@phoenix/store/playground";
 
-const { failure, commitMutation, createLlmEvaluator } = vi.hoisted(() => ({
-  failure: { error: new Error("unset") },
-  commitMutation: vi.fn(),
-  createLlmEvaluator: vi.fn(),
-}));
+const { failure, commitMutation, createLlmEvaluator, playgroundStoreRef } =
+  vi.hoisted(() => ({
+    failure: { error: new Error("unset") },
+    commitMutation: vi.fn(),
+    createLlmEvaluator: vi.fn(),
+    playgroundStoreRef: { current: null as PlaygroundStore | null },
+  }));
 vi.mock("react-relay", async (importOriginal) => ({
   ...(await importOriginal<typeof ReactRelay>()),
   useMutation: () => [
@@ -54,12 +59,20 @@ vi.mock("@phoenix/contexts/NotificationContext", () => ({
 }));
 vi.mock(
   "@phoenix/pages/project/evaluators/ProjectEvaluatorFormSections",
-  async (importOriginal) => ({
-    ...(await importOriginal<object>()),
-    ProjectLlmEvaluatorFormSections: () => null,
-    ProjectCodeEvaluatorFormSections: () => null,
-    ProjectEvaluatorInputMappingDock: () => null,
-  })
+  async (importOriginal) => {
+    const { usePlaygroundStore } =
+      await import("@phoenix/contexts/PlaygroundContext");
+    return {
+      ...(await importOriginal<object>()),
+      // Stands in for the prompt editor, which writes through this store.
+      ProjectLlmEvaluatorFormSections: () => {
+        playgroundStoreRef.current = usePlaygroundStore();
+        return null;
+      },
+      ProjectCodeEvaluatorFormSections: () => null,
+      ProjectEvaluatorInputMappingDock: () => null,
+    };
+  }
 );
 vi.mock("@phoenix/pages/project/evaluators/ProjectEvaluatorScopePanel", () => ({
   ProjectEvaluatorScopePanel: () => null,
@@ -358,5 +371,200 @@ describe("PXI submitting a project evaluator form whose save button is disabled"
     });
     await callOperation("evaluators.project.attach.submit");
     expect(commitMutation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Closing a project evaluator form", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const onOpenChange = vi.fn();
+  const agentStore = createAgentStore();
+  agentStore.getState().setPermissions({ edits: "bypass" });
+  const callOperation = (name: string, input: unknown = {}) => {
+    const action = agentStore.getState().registeredClientActions[name];
+    expect(action, name).toBeDefined();
+    return act(() => action(input, { callId: "call-1", sessionId: null }));
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+  const renderWithProviders = (children: ReactNode) =>
+    act(async () =>
+      root.render(
+        <ThemeContext.Provider
+          value={{
+            theme: "light",
+            themeMode: "light",
+            systemTheme: "light",
+            setThemeMode: vi.fn(),
+          }}
+        >
+          <PreferencesProvider>
+            <AgentContext.Provider value={agentStore}>
+              {children}
+            </AgentContext.Provider>
+          </PreferencesProvider>
+        </ThemeContext.Provider>
+      )
+    );
+  const render = (creationMode: ProjectEvaluatorCreationMode) =>
+    renderWithProviders(
+      <CreateProjectEvaluatorSlideover
+        isOpen
+        onOpenChange={onOpenChange}
+        projectId="project-1"
+        creationMode={creationMode}
+        onCreated={vi.fn()}
+      />
+    );
+  const editDescription = () =>
+    callOperation("evaluators.llm.edit", {
+      operations: [{ type: "set_description", description: "Edited" }],
+    });
+  /** Types into the first prompt message the way the prompt editor does. */
+  const editPromptText = () =>
+    act(() => {
+      const state = playgroundStoreRef.current?.getState();
+      const instance = state?.instances[0];
+      invariant(instance?.template.__type === "chat", "a chat prompt");
+      const [messageId] = instance.template.messageIds;
+      state?.updateMessage({
+        instanceId: instance.id,
+        messageId,
+        patch: { content: "Edited prompt" },
+      });
+    });
+  const pressEscape = () =>
+    act(() => {
+      document
+        .querySelector('[role="dialog"]')
+        ?.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+        );
+    });
+  const clickOutside = () =>
+    act(() => {
+      const underlay = document.querySelector(
+        '[data-testid="viewport-modal-overlay"]'
+      );
+      underlay?.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, button: 0 })
+      );
+      underlay?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, button: 0 })
+      );
+    });
+  const pressButton = (name: string) => {
+    const button = Array.from(document.querySelectorAll("button")).find(
+      (candidate) =>
+        candidate.textContent?.trim() === name ||
+        candidate.getAttribute("data-testid") === name
+    );
+    expect(button, name).toBeDefined();
+    return act(async () => button?.click());
+  };
+  const isDiscardDialogOpen = () =>
+    document.querySelector('[role="dialog"][aria-label="Discard changes"]') !=
+    null;
+
+  it("Escape asks before discarding an edit, and Keep editing returns to the form", async () => {
+    await render(llmTemplate);
+    await editDescription();
+    await pressEscape();
+    expect(isDiscardDialogOpen()).toBe(true);
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    await pressButton("Keep editing");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(isDiscardDialogOpen()).toBe(false);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    const draft = await callOperation("evaluators.llm.read");
+    expect(JSON.stringify(draft)).toContain("Edited");
+  });
+
+  it("the close button asks before discarding an edit", async () => {
+    await render(llmTemplate);
+    await editDescription();
+    await pressButton("dialog-close-button");
+    expect(isDiscardDialogOpen()).toBe(true);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("Cancel asks before discarding an edit", async () => {
+    await render(llmTemplate);
+    await editDescription();
+    await pressButton("Cancel");
+    expect(isDiscardDialogOpen()).toBe(true);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("a click outside asks after the prompt text is edited", async () => {
+    await render(llmTemplate);
+    await editPromptText();
+    await clickOutside();
+    expect(isDiscardDialogOpen()).toBe(true);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("Escape asks after the source of a new code evaluator is edited", async () => {
+    await render({ kind: "newCode" });
+    const edited = await callOperation("evaluators.code.edit", {
+      operations: [
+        { type: "set_sandbox_config", sandboxConfigId: "sandbox-1" },
+        {
+          type: "set_source_code",
+          sourceCode: "def evaluate():\n    return 0\n",
+        },
+      ],
+    });
+    expect(edited).toMatchObject({ ok: true });
+    await pressEscape();
+    expect(isDiscardDialogOpen()).toBe(true);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "an LLM evaluator", creationMode: llmTemplate },
+    {
+      name: "a new code evaluator",
+      creationMode: { kind: "newCode" } as const,
+    },
+  ])(
+    "$name with no edits closes at once on a click outside",
+    async ({ creationMode }) => {
+      await render(creationMode);
+      await clickOutside();
+      expect(isDiscardDialogOpen()).toBe(false);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    }
+  );
+
+  it("the close handed to the form skips the check, so closing after a save does not ask", async () => {
+    await renderWithProviders(
+      <ProjectEvaluatorSlideover
+        isOpen
+        onOpenChange={onOpenChange}
+        title="Edit evaluator"
+      >
+        {(close, registerDirtyCheck) => {
+          registerDirtyCheck(() => true);
+          return (
+            <button type="button" onClick={close}>
+              Saved
+            </button>
+          );
+        }}
+      </ProjectEvaluatorSlideover>
+    );
+    await pressButton("Saved");
+    expect(isDiscardDialogOpen()).toBe(false);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });
